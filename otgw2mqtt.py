@@ -15,6 +15,7 @@ Configuration comes from environment variables (systemd EnvironmentFile=, or --e
 import argparse
 import asyncio
 import contextlib
+import itertools
 import json
 import logging
 import math
@@ -30,8 +31,10 @@ from typing import Any, Callable, Iterable, Mapping
 
 import aiomqtt
 from influxdb import InfluxDBClient
+from influxdb.exceptions import InfluxDBClientError
+from influxdb.line_protocol import make_line
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 SCRIPTNAME = "otgw2mqtt"
 HOSTNAME = socket.gethostname()
@@ -50,8 +53,9 @@ THERMOSTAT_MAX_AGE = 120.0     # relative mode: hand back to the thermostat when
 SHUTDOWN_TIMEOUT = 3.0
 INFLUX_FLUSH_INTERVAL = 5.0
 INFLUX_BATCH_SIZE = 100
-INFLUX_MAX_BUFFER = 10000
 INFLUX_MAX_WRITE = 5000      # points per write call
+INFLUX_RETRY_MIN = 10.0      # after a failed write, retry after this long, doubling up to INFLUX_RETRY_MAX
+INFLUX_RETRY_MAX = 300.0
 TIMESTAMP_MAX_SKEW = 300.0   # otmonitor timestamps further in the future than this are replaced with now
 TIMESTAMP_MAX_AGE = 30 * 86400.0  # ... as are timestamps older than this
 SPIKE_CONFIRM = 3            # consecutive consistent readings needed to accept a large jump
@@ -132,6 +136,7 @@ class Config:  # pylint: disable=too-many-instance-attributes
   influx_password: str
   influx_database: str
   influx_measurement: str
+  influx_max_queue: int
   ha_enabled: bool
   ha_discovery_prefix: str
   override_min: float
@@ -166,6 +171,7 @@ class Config:  # pylint: disable=too-many-instance-attributes
       influx_password=_env_str(env, "INFLUXDB_PASSWORD"),
       influx_database=_env_str(env, "INFLUXDB_DATABASE", "sensors"),
       influx_measurement=_env_str(env, "INFLUXDB_MEASUREMENT", "environmental"),
+      influx_max_queue=_env_int(env, "INFLUXDB_MAX_QUEUE", 50000),
       ha_enabled=_env_bool(env, "HA_ENABLED", True),
       ha_discovery_prefix=_env_str(env, "HA_DISCOVERY_PREFIX", "homeassistant"),
       override_min=_env_float(env, "OVERRIDE_MIN", 10.0),
@@ -195,6 +201,8 @@ class Config:  # pylint: disable=too-many-instance-attributes
       raise ConfigError("HEARTBEAT must be >= 0")
     if not 0 <= self.ha_update_interval <= 3600:
       raise ConfigError("HA_UPDATE_INTERVAL must be between 0 (disabled) and 3600 seconds")
+    if not 1000 <= self.influx_max_queue <= 10_000_000:
+      raise ConfigError("INFLUXDB_MAX_QUEUE must be between 1000 and 10000000 points")
     for name in ("mqtt_port", "otgw_port", "influx_port"):
       if not 0 < getattr(self, name) < 65536:
         raise ConfigError(f"{name.upper()} must be a valid TCP port")
@@ -648,44 +656,89 @@ class Override:
 # --------------------------------------------------------------------------------------------------
 # InfluxDB 1.x writer
 # --------------------------------------------------------------------------------------------------
-class InfluxWriter:
-  def __init__(self, cfg: Config, dryrun: bool):
+class InfluxWriter:  # pylint: disable=too-many-instance-attributes  # buffer and retry bookkeeping
+  """Buffers points as line protocol and writes them in batches, off the event loop.
+
+  While InfluxDB is unreachable the points stay buffered (at most INFLUXDB_MAX_QUEUE, oldest dropped first) and
+  writes are retried with backoff. Points InfluxDB rejects as invalid (HTTP 400) are dropped, so they can't block
+  the buffer.
+  """
+
+  def __init__(self, cfg: Config, dryrun: bool, clock: Callable[[], float] = time.monotonic):
     self.enabled = bool(cfg.influx_host)
     self._dryrun = dryrun
+    self._clock = clock
     self._measurement = cfg.influx_measurement
     self._tags = {"host": HOSTNAME, "id": cfg.boiler_name}
-    self._buffer: deque[dict] = deque(maxlen=INFLUX_MAX_BUFFER)
+    self._buffer: deque[str] = deque(maxlen=cfg.influx_max_queue)
     self._wake = asyncio.Event()
+    self._failures = 0       # consecutive failed writes
+    self._retry_at = 0.0     # clock() before which no write is attempted
+    self._dropped = 0        # points dropped from a full buffer since the last successful write
+    self._dropped_total = 0
     self._client = None
     if self.enabled and not dryrun:
+      # Short timeout and a single try (retries=0 would mean forever): the backoff below does the retrying,
+      # and a hanging write would hold up the shutdown.
       self._client = InfluxDBClient(host=cfg.influx_host, port=cfg.influx_port, username=cfg.influx_username or None,
-                                    password=cfg.influx_password or None, database=cfg.influx_database, timeout=10)
+                                    password=cfg.influx_password or None, database=cfg.influx_database, timeout=5,
+                                    retries=1)
 
   def add(self, name: str, value: Any, ts: float):
     if not self.enabled:
       return
     if len(self._buffer) == self._buffer.maxlen:
-      logger.warning("InfluxDB buffer full, dropping oldest point")
-    self._buffer.append({"measurement": self._measurement, "tags": self._tags, "fields": {name: value}, "time": int(ts * 1000)})
+      if not self._dropped:
+        logger.warning("InfluxDB buffer full (%d points), dropping the oldest points", self._buffer.maxlen)
+      self._dropped += 1
+      self._dropped_total += 1
+    # make_line is what the client uses for its own JSON points, so field types stay the same (ints get 'i').
+    self._buffer.append(make_line(self._measurement, tags=self._tags, fields={name: value}, time=int(ts * 1000)))
     if len(self._buffer) >= INFLUX_BATCH_SIZE:
       self._wake.set()
 
-  async def flush(self):
-    if not self._buffer:
-      return
-    batch = [self._buffer[i] for i in range(min(len(self._buffer), INFLUX_MAX_WRITE))]
-    if self._dryrun:
-      for point in batch:
-        logger.debug("DRYRUN would write to InfluxDB: %s", point)
-    else:
-      try:
-        await asyncio.to_thread(self._client.write_points, batch, time_precision="ms")
-      except Exception as e:  # pylint: disable=broad-exception-caught  # requests/influx raise many types
-        logger.warning("InfluxDB write of %d points failed (%d buffered): %s", len(batch), len(self._buffer), e)
-        return
-      logger.debug("Wrote %d points to InfluxDB", len(batch))
-    for _ in batch:
-      self._buffer.popleft()
+  async def flush(self) -> bool:
+    """Write the buffer in batches of INFLUX_MAX_WRITE. Returns False when a write failed (points stay buffered)."""
+    while self._buffer:
+      batch = list(itertools.islice(self._buffer, INFLUX_MAX_WRITE))
+      dropped_before = self._dropped_total
+      if self._dryrun:
+        for line in batch:
+          logger.debug("DRYRUN would write to InfluxDB: %s", line)
+      else:
+        try:
+          await asyncio.to_thread(self._client.write_points, batch, time_precision="ms", protocol="line")
+        except InfluxDBClientError as e:
+          if e.code != 400:
+            return self._failed(e)
+          logger.error("InfluxDB rejected %d point(s), dropping them: %s", len(batch), e)
+        except Exception as e:  # pylint: disable=broad-exception-caught  # requests/influx raise many types
+          return self._failed(e)
+        else:
+          logger.debug("Wrote %d points to InfluxDB", len(batch))
+      # add() may have pushed some of this batch out of a full buffer during the write: don't remove newer points.
+      for _ in range(len(batch) - (self._dropped_total - dropped_before)):
+        self._buffer.popleft()
+    if self._failures:
+      logger.info("InfluxDB reachable again, buffered points written%s",
+                  f" ({self._dropped} oldest points were dropped)" if self._dropped else "")
+    self._failures = 0
+    self._retry_at = 0.0
+    self._dropped = 0
+    return True
+
+  def _failed(self, exc: Exception) -> bool:
+    # Keep the points and retry later; an InfluxDB outage must not affect MQTT or the override.
+    self._failures += 1
+    delay = min(INFLUX_RETRY_MAX, INFLUX_RETRY_MIN * 2 ** (self._failures - 1))
+    self._retry_at = self._clock() + delay
+    logger.warning("InfluxDB write failed: %s; %d point(s) buffered, retrying in %d s", exc, len(self._buffer), delay)
+    return False
+
+  def log_unwritten(self):
+    """At shutdown: report the points that could not be written."""
+    if self._buffer and not self._dryrun:
+      logger.warning("Exiting with %d unwritten InfluxDB point(s); they are lost", len(self._buffer))
 
   async def run(self):
     if not self.enabled:
@@ -695,7 +748,8 @@ class InfluxWriter:
       with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(self._wake.wait(), INFLUX_FLUSH_INTERVAL)
       self._wake.clear()
-      await self.flush()
+      if self._clock() >= self._retry_at:
+        await self.flush()
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1267,6 +1321,7 @@ async def run(cfg: Config, dryrun: bool) -> int:
     notifier.notify("STOPPING=1", "STATUS=Shutting down")
     with contextlib.suppress(Exception):
       await asyncio.wait_for(influx.flush(), SHUTDOWN_TIMEOUT)
+    influx.log_unwritten()
     notifier.close()
   return 1 if failed else 0
 

@@ -105,6 +105,7 @@ All settings are environment variables, normally kept in `otgw2mqtt.env`. See
 | `INFLUXDB_USERNAME` / `INFLUXDB_PASSWORD` | empty | |
 | `INFLUXDB_DATABASE` | `sensors` | |
 | `INFLUXDB_MEASUREMENT` | `environmental` | |
+| `INFLUXDB_MAX_QUEUE` | `50000` | Points kept in memory while InfluxDB is unreachable (1000 to 10 000 000). Oldest dropped first |
 | `HA_ENABLED` | `true` | Publish Home Assistant discovery |
 | `HA_DISCOVERY_PREFIX` | `homeassistant` | |
 | `HA_UPDATE_INTERVAL` | `10` | Numeric values go to MQTT / HA at most once per N seconds (time-weighted average); `0` = no limit |
@@ -193,8 +194,17 @@ Numeric (float) values are published to `OUT_TOPIC/<name>` at most once per `HA_
 ## InfluxDB
 
 One point per value: measurement `INFLUXDB_MEASUREMENT`, tags `host` and `id` (= `BOILER_NAME`), field `<name>`, time from
-otmonitor's timestamp. Writes are batched every 5 s and run off the event loop; on failures up to 10 000 points are
-buffered and retried.
+otmonitor's timestamp. Writes are batched every 5 s and run off the event loop, so a slow or unreachable InfluxDB never
+holds up MQTT or the override.
+
+- **While InfluxDB is unreachable,** points are kept in memory, up to `INFLUXDB_MAX_QUEUE`. At one point every 7 s, the
+  default of 50 000 covers about 4 days and takes roughly 7 MB. When the buffer is full, the oldest points are dropped,
+  with one warning.
+- **Retries back off:** 10 s after the first failure, doubling up to 5 min. When InfluxDB is back, the buffer is written
+  in batches of 5000 and one line is logged (with the number of dropped points, if any).
+- **Rejected points are dropped.** If InfluxDB rejects points as invalid (HTTP 400, e.g. a field type conflict), they
+  are dropped and logged, so they can't block the buffer. Other errors (e.g. a missing database) are retried.
+- **On shutdown,** the buffer is flushed once. Points still unwritten are lost, and the number is logged.
 
 ## Control setpoint override
 

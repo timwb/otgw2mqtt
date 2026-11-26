@@ -9,12 +9,19 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import otgw2mqtt as og  # noqa: E402  pylint: disable=wrong-import-position,import-error
+from influxdb.exceptions import InfluxDBClientError  # noqa: E402  pylint: disable=wrong-import-position
+from influxdb.line_protocol import make_lines  # noqa: E402  pylint: disable=wrong-import-position
 
 BASE_ENV = {"MQTT_HOST": "broker", "BOILER_NAME": "HP-M_25_i"}
 
 
 def make_cfg(**overrides) -> og.Config:
   return og.Config.from_env({**BASE_ENV, **overrides})
+
+
+def line_field(line: str) -> str:
+  """The field set of a line protocol point ('<measurement>,<tags> <fields> <time>')."""
+  return line.rsplit(" ", 2)[1]
 
 
 class FakeClock:  # pylint: disable=too-few-public-methods
@@ -211,6 +218,7 @@ class TestConfig(unittest.TestCase):
     self.assertEqual(cfg.out_topic, "otgw2mqtt/HP-M_25_i")
     self.assertEqual(cfg.mqtt_port, 1883)
     self.assertTrue(cfg.ha_enabled)
+    self.assertEqual(cfg.influx_max_queue, 50000)
 
   def test_errors(self):
     bad = [
@@ -222,10 +230,112 @@ class TestConfig(unittest.TestCase):
       {"HA_ENABLED": "perhaps"},
       {"OVERRIDE_REFRESH": "1"},
       {"HA_UPDATE_INTERVAL": "-1"},
+      {"INFLUXDB_MAX_QUEUE": "999"},
+      {"INFLUXDB_MAX_QUEUE": "lots"},
     ]
     for overrides in bad:
       with self.assertRaises(og.ConfigError, msg=overrides):
         make_cfg(**overrides)
+
+
+class FakeInfluxClient:  # pylint: disable=too-few-public-methods
+  """Stands in for InfluxDBClient.write_points; raises the queued errors first."""
+
+  def __init__(self):
+    self.errors = []
+    self.written = []
+    self.during_write = None
+
+  def write_points(self, points, time_precision=None, protocol=None):
+    assert time_precision == "ms" and protocol == "line"
+    callback, self.during_write = self.during_write, None   # once
+    if callback:
+      callback()
+    if self.errors:
+      raise self.errors.pop(0)
+    self.written.extend(points)
+
+
+class TestInfluxWriter(unittest.IsolatedAsyncioTestCase):
+  def make_writer(self, **env):
+    self.clock = FakeClock(1000.0)
+    writer = og.InfluxWriter(make_cfg(INFLUXDB_HOST="influx", **env), dryrun=False, clock=self.clock)
+    writer._client = self.client = FakeInfluxClient()  # pylint: disable=protected-access
+    return writer
+
+  def test_field_types_match_the_json_protocol(self):
+    writer = self.make_writer()
+    for value in (3, 2.5, True, "text"):
+      writer.add("x", value, 1_700_000_000.123)
+      expected = make_lines({"points": [{"measurement": "environmental", "tags": {"host": socket.gethostname(),
+                             "id": "HP-M_25_i"}, "fields": {"x": value}, "time": 1_700_000_000_123}]})
+      self.assertEqual(writer._buffer[-1] + "\n", expected)  # pylint: disable=protected-access
+    self.assertEqual(line_field(writer._buffer[0]), "x=3i")  # pylint: disable=protected-access
+
+  async def test_outage_buffers_and_backs_off(self):
+    writer = self.make_writer()
+    writer.add("a", 1.0, 1_700_000_000)
+    self.client.errors = [ConnectionError("down"), ConnectionError("down")]
+    with self.assertLogs(og.logger, "WARNING"):
+      self.assertFalse(await writer.flush())
+    self.assertEqual(writer._retry_at, 1010.0)  # pylint: disable=protected-access
+    with self.assertLogs(og.logger, "WARNING"):
+      self.assertFalse(await writer.flush())
+    self.assertEqual(writer._retry_at, 1020.0)  # pylint: disable=protected-access
+    self.assertEqual(len(writer._buffer), 1)  # pylint: disable=protected-access
+    writer.add("a", 2.0, 1_700_000_001)
+    with self.assertLogs(og.logger, "INFO") as cm:
+      self.assertTrue(await writer.flush())
+    self.assertIn("reachable again", cm.output[-1])
+    self.assertEqual([line_field(p) for p in self.client.written], ["a=1.0", "a=2.0"])
+    self.assertEqual(len(writer._buffer), 0)  # pylint: disable=protected-access
+    self.assertEqual(writer._failures, 0)  # pylint: disable=protected-access
+
+  async def test_backoff_is_capped(self):
+    writer = self.make_writer()
+    writer.add("a", 1.0, 1_700_000_000)
+    self.client.errors = [ConnectionError("down")] * 10
+    with self.assertLogs(og.logger, "WARNING"):
+      for _ in range(10):
+        await writer.flush()
+    self.assertEqual(writer._retry_at, 1000.0 + og.INFLUX_RETRY_MAX)  # pylint: disable=protected-access
+
+  async def test_rejected_points_are_dropped(self):
+    writer = self.make_writer()
+    writer.add("a", 1.0, 1_700_000_000)
+    self.client.errors = [InfluxDBClientError("field type conflict", 400)]
+    with self.assertLogs(og.logger, "ERROR"):
+      self.assertTrue(await writer.flush())
+    self.assertEqual(len(writer._buffer), 0)  # pylint: disable=protected-access
+    writer.add("a", 1.0, 1_700_000_000)
+    self.client.errors = [InfluxDBClientError("database not found", 404)]
+    with self.assertLogs(og.logger, "WARNING"):
+      self.assertFalse(await writer.flush())          # other client errors are retried
+    self.assertEqual(len(writer._buffer), 1)  # pylint: disable=protected-access
+
+  async def test_full_buffer_drops_oldest_and_warns_once(self):
+    writer = self.make_writer(INFLUXDB_MAX_QUEUE="1000")
+    with self.assertLogs(og.logger, "WARNING") as cm:
+      for i in range(1005):
+        writer.add("a", i, 1_700_000_000 + i)
+    self.assertEqual(len(cm.output), 1)
+    self.assertEqual(len(writer._buffer), 1000)  # pylint: disable=protected-access
+    self.assertEqual(line_field(writer._buffer[0]), "a=5i")  # pylint: disable=protected-access
+    writer._failures = 1  # pylint: disable=protected-access
+    with self.assertLogs(og.logger, "INFO") as cm:
+      await writer.flush()
+    self.assertIn("5 oldest points were dropped", cm.output[-1])
+
+  async def test_points_added_during_a_write_are_kept(self):
+    writer = self.make_writer(INFLUXDB_MAX_QUEUE="1000")
+    for i in range(1000):
+      writer.add("a", i, 1_700_000_000 + i)
+    self.client.during_write = lambda: [writer.add("b", i, 1_700_001_000 + i) for i in range(3)]
+    with self.assertLogs(og.logger, "WARNING"):   # buffer full during the write
+      self.assertTrue(await writer.flush())
+    # The 3 oldest points were pushed out during the write but had been written; the new ones follow, once.
+    fields = [line_field(p) for p in self.client.written]
+    self.assertEqual(fields, [f"a={i}i" for i in range(1000)] + ["b=0i", "b=1i", "b=2i"])
 
 
 class TestTimeWeightedLimiter(unittest.TestCase):
@@ -423,7 +533,7 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(self.bridge.sent[-1][0], "otgw2mqtt/HP-M_25_i/boilerwatertemperature")
     self.assertEqual(json.loads(self.bridge.sent[-1][1])["value"], 33.33)
     self.assertFalse(self.bridge.sent[-1][2])            # readings are not retained
-    self.assertEqual(self.influx._buffer[-1]["fields"], {"boilerwatertemperature": 33.33})  # pylint: disable=protected-access
+    self.assertEqual(line_field(self.influx._buffer[-1]), "boilerwatertemperature=33.33")  # pylint: disable=protected-access
     # duplicate within heartbeat is not re-emitted
     await self.bridge.handle_otmonitor("boilerwatertemperature", payload)
     self.assertEqual(len(self.bridge.states()), 1)
@@ -468,8 +578,9 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
       await self.bridge.handle_otmonitor("boilerwatertemperature", json.dumps({"value": v}).encode())
     temps = [json.loads(p)["value"] for t, p, _ in self.bridge.sent if t.endswith("/boilerwatertemperature")]
     self.assertEqual(temps, [30.0])                     # only the first reading went out directly
-    fields = [p["fields"]["boilerwatertemperature"] for p in self.influx._buffer]  # pylint: disable=protected-access
-    self.assertEqual(fields, [30.0, 31.0, 32.0])        # InfluxDB gets full resolution
+    fields = [line_field(line) for line in self.influx._buffer]  # pylint: disable=protected-access
+    self.assertEqual(fields, ["boilerwatertemperature=30.0", "boilerwatertemperature=31.0",
+                              "boilerwatertemperature=32.0"])  # InfluxDB gets full resolution
     await self.bridge.handle_otmonitor("flame", b"true")
     self.assertTrue(self.bridge.sent[-1][0].endswith("/flame"))   # flags are not delayed
     self.clock.t = 1_700_000_010.0
